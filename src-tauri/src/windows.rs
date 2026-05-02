@@ -321,19 +321,14 @@ mod platform {
         if raw.is_null() {
             return 0.0;
         }
-        let num: CFNumber =
-            unsafe { TCFType::wrap_under_get_rule(raw as CFNumberRef) };
+        let num: CFNumber = unsafe { TCFType::wrap_under_get_rule(raw as CFNumberRef) };
         num.to_f64().unwrap_or(0.0)
     }
 
     // Extract an i64 from a CFDictionary using a raw CFStringRef key.
     fn dict_i64(dict: &CFDictionary, key_ref: CFStringRef) -> i64 {
-        let raw: *const c_void = unsafe {
-            CFDictionaryGetValue(
-                dict.as_concrete_TypeRef(),
-                key_ref as *const c_void,
-            )
-        };
+        let raw: *const c_void =
+            unsafe { CFDictionaryGetValue(dict.as_concrete_TypeRef(), key_ref as *const c_void) };
         if raw.is_null() {
             return 0;
         }
@@ -343,17 +338,12 @@ mod platform {
 
     // Extract a String from a CFDictionary using a raw CFStringRef key.
     fn dict_string(dict: &CFDictionary, key_ref: CFStringRef) -> Option<String> {
-        let raw: *const c_void = unsafe {
-            CFDictionaryGetValue(
-                dict.as_concrete_TypeRef(),
-                key_ref as *const c_void,
-            )
-        };
+        let raw: *const c_void =
+            unsafe { CFDictionaryGetValue(dict.as_concrete_TypeRef(), key_ref as *const c_void) };
         if raw.is_null() {
             return None;
         }
-        let cf_str: CFString =
-            unsafe { TCFType::wrap_under_get_rule(raw as CFStringRef) };
+        let cf_str: CFString = unsafe { TCFType::wrap_under_get_rule(raw as CFStringRef) };
         Some(cf_str.to_string())
     }
 
@@ -517,9 +507,8 @@ mod platform {
         let mut results = Vec::new();
 
         for i in 0..count {
-            let raw_ptr: *const c_void = unsafe {
-                CFArrayGetValueAtIndex(array.as_concrete_TypeRef(), i as isize)
-            };
+            let raw_ptr: *const c_void =
+                unsafe { CFArrayGetValueAtIndex(array.as_concrete_TypeRef(), i as isize) };
             if raw_ptr.is_null() {
                 continue;
             }
@@ -547,15 +536,11 @@ mod platform {
             let pid = dict_i64(&dict, unsafe { kCGWindowOwnerPID }) as u32;
 
             // App name used as class_name (no window class concept on macOS)
-            let class_name =
-                dict_string(&dict, unsafe { kCGWindowOwnerName }).unwrap_or_default();
+            let class_name = dict_string(&dict, unsafe { kCGWindowOwnerName }).unwrap_or_default();
 
             // Bounds — kCGWindowBounds is a nested CFDictionary with X/Y/Width/Height
             let bounds_raw: *const c_void = unsafe {
-                CFDictionaryGetValue(
-                    dict.as_concrete_TypeRef(),
-                    kCGWindowBounds as *const c_void,
-                )
+                CFDictionaryGetValue(dict.as_concrete_TypeRef(), kCGWindowBounds as *const c_void)
             };
 
             let (x, y, width, height) = if !bounds_raw.is_null() {
@@ -602,9 +587,130 @@ mod platform {
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
     use super::WindowInfo;
+    use std::process::Command;
+
+    fn command_output(program: &str, args: &[&str]) -> Option<String> {
+        let out = Command::new(program).args(args).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn parse_window_ids(raw: &str) -> Vec<String> {
+        raw.split(|c: char| c.is_whitespace() || c == ',')
+            .filter_map(|part| {
+                let trimmed = part.trim();
+                if trimmed.starts_with("0x") {
+                    Some(trimmed.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn parse_quoted(raw: &str) -> Option<String> {
+        let start = raw.find('"')?;
+        let rest = &raw[start + 1..];
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    }
+
+    fn parse_cardinal(raw: &str) -> Option<u32> {
+        raw.split(|c: char| !c.is_ascii_digit())
+            .find(|part| !part.is_empty())
+            .and_then(|part| part.parse().ok())
+    }
+
+    fn parse_geometry(raw: &str) -> Option<(i32, i32, u32, u32)> {
+        let mut x = None;
+        let mut y = None;
+        let mut width = None;
+        let mut height = None;
+
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("Absolute upper-left X:") {
+                x = v.trim().parse::<i32>().ok();
+            } else if let Some(v) = trimmed.strip_prefix("Absolute upper-left Y:") {
+                y = v.trim().parse::<i32>().ok();
+            } else if let Some(v) = trimmed.strip_prefix("Width:") {
+                width = v.trim().parse::<u32>().ok();
+            } else if let Some(v) = trimmed.strip_prefix("Height:") {
+                height = v.trim().parse::<u32>().ok();
+            }
+        }
+
+        Some((x?, y?, width?, height?))
+    }
+
+    fn window_title(id: &str) -> Option<String> {
+        let props = command_output("xprop", &["-id", id, "_NET_WM_NAME", "WM_NAME"])?;
+        for line in props.lines() {
+            if line.starts_with("_NET_WM_NAME") {
+                if let Some(title) = parse_quoted(line) {
+                    if !title.is_empty() {
+                        return Some(title);
+                    }
+                }
+            }
+        }
+        for line in props.lines() {
+            if line.starts_with("WM_NAME") {
+                if let Some(title) = parse_quoted(line) {
+                    if !title.is_empty() {
+                        return Some(title);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn window_pid(id: &str) -> u32 {
+        command_output("xprop", &["-id", id, "_NET_WM_PID"])
+            .and_then(|raw| parse_cardinal(&raw))
+            .unwrap_or(0)
+    }
+
+    fn window_class(id: &str) -> String {
+        command_output("xprop", &["-id", id, "WM_CLASS"])
+            .and_then(|raw| parse_quoted(&raw))
+            .unwrap_or_default()
+    }
 
     pub fn list_windows() -> Vec<WindowInfo> {
-        Vec::new()
+        let ids = command_output("xprop", &["-root", "_NET_CLIENT_LIST_STACKING"])
+            .or_else(|| command_output("xprop", &["-root", "_NET_CLIENT_LIST"]))
+            .map(|raw| parse_window_ids(&raw))
+            .unwrap_or_default();
+
+        let mut results = Vec::new();
+        for id in ids {
+            let title = match window_title(&id) {
+                Some(t) => t,
+                None => continue,
+            };
+            let geom =
+                command_output("xwininfo", &["-id", &id]).and_then(|raw| parse_geometry(&raw));
+            let (x, y, width, height) = match geom {
+                Some(g) if g.2 > 0 && g.3 > 0 => g,
+                _ => continue,
+            };
+            let hwnd = u64::from_str_radix(id.trim_start_matches("0x"), 16).unwrap_or(0);
+            results.push(WindowInfo {
+                hwnd,
+                title,
+                pid: window_pid(&id),
+                x,
+                y,
+                width,
+                height,
+                class_name: window_class(&id),
+            });
+        }
+        results
     }
 
     pub fn focus_window(_hwnd: u64) -> bool {
