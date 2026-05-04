@@ -610,11 +610,48 @@ mod platform {
             .collect()
     }
 
-    fn parse_quoted(raw: &str) -> Option<String> {
-        let start = raw.find('"')?;
-        let rest = &raw[start + 1..];
-        let end = rest.find('"')?;
-        Some(rest[..end].to_string())
+    pub(super) fn parse_quoted(raw: &str) -> Option<String> {
+        parse_quoted_strings(raw).into_iter().next()
+    }
+
+    fn parse_quoted_strings(raw: &str) -> Vec<String> {
+        let mut strings = Vec::new();
+        let mut chars = raw.chars();
+
+        while let Some(ch) = chars.next() {
+            if ch != '"' {
+                continue;
+            }
+
+            let mut value = String::new();
+            let mut escaped = false;
+
+            for ch in chars.by_ref() {
+                if escaped {
+                    match ch {
+                        '"' | '\\' => value.push(ch),
+                        _ => {
+                            value.push('\\');
+                            value.push(ch);
+                        }
+                    }
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    strings.push(value);
+                    break;
+                } else {
+                    value.push(ch);
+                }
+            }
+        }
+
+        strings
+    }
+
+    pub(super) fn parse_wm_class(raw: &str) -> Option<String> {
+        parse_quoted_strings(raw).into_iter().nth(1)
     }
 
     fn parse_cardinal(raw: &str) -> Option<u32> {
@@ -676,7 +713,7 @@ mod platform {
 
     fn window_class(id: &str) -> String {
         command_output("xprop", &["-id", id, "WM_CLASS"])
-            .and_then(|raw| parse_quoted(&raw))
+            .and_then(|raw| parse_wm_class(&raw))
             .unwrap_or_default()
     }
 
@@ -767,6 +804,25 @@ pub fn find_windows(query: &str) -> Vec<WindowInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn x11_wm_class_uses_class_component() {
+        let raw = r#"WM_CLASS(STRING) = "Navigator", "firefox""#;
+
+        assert_eq!(platform::parse_wm_class(raw), Some("firefox".to_string()));
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[test]
+    fn x11_quoted_string_allows_escaped_quotes() {
+        let raw = r#"_NET_WM_NAME(UTF8_STRING) = "Trade \"Ladder\" - /ES""#;
+
+        assert_eq!(
+            platform::parse_quoted(raw),
+            Some("Trade \"Ladder\" - /ES".to_string())
+        );
+    }
 
     #[test]
     fn find_windows_empty_query_returns_all() {
