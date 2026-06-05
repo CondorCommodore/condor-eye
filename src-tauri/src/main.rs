@@ -7,7 +7,6 @@ mod claude;
 mod compare;
 mod config;
 mod http_api;
-mod review;
 mod truth;
 mod windows;
 
@@ -46,10 +45,7 @@ async fn capture_and_compare(
     let cfg = state.config.lock().unwrap().clone();
     let profiles = state.profiles.lock().unwrap().clone();
 
-    eprintln!(
-        "[VV] capture_and_compare: symbol={}, mode={}, profile={}",
-        symbol, mode, profile_name
-    );
+    eprintln!("[VV] capture_and_compare: symbol={}, mode={}, profile={}", symbol, mode, profile_name);
 
     // Find the requested profile
     let profile = profiles
@@ -75,21 +71,13 @@ async fn capture_and_compare(
     let cap_h = size.height;
 
     // 3. Capture screen region (blocking I/O)
-    eprintln!(
-        "[VV] capturing region: x={}, y={}, w={}, h={}",
-        cap_x, cap_y, cap_w, cap_h
-    );
-    let png =
-        tokio::task::spawn_blocking(move || capture::capture_region(cap_x, cap_y, cap_w, cap_h))
-            .await
-            .map_err(|e| {
-                eprintln!("[VV] ERROR capture join: {}", e);
-                format!("Task join: {}", e)
-            })?
-            .map_err(|e| {
-                eprintln!("[VV] ERROR capture: {}", e);
-                format!("Capture: {}", e)
-            })?;
+    eprintln!("[VV] capturing region: x={}, y={}, w={}, h={}", cap_x, cap_y, cap_w, cap_h);
+    let png = tokio::task::spawn_blocking(move || {
+        capture::capture_region(cap_x, cap_y, cap_w, cap_h)
+    })
+    .await
+    .map_err(|e| { eprintln!("[VV] ERROR capture join: {}", e); format!("Task join: {}", e) })?
+    .map_err(|e| { eprintln!("[VV] ERROR capture: {}", e); format!("Capture: {}", e) })?;
     eprintln!("[VV] captured {} bytes PNG", png.len());
 
     // 4. Restore frame
@@ -97,20 +85,16 @@ async fn capture_and_compare(
 
     // 5. Send to Claude API (async — profile provides the prompt)
     let start = std::time::Instant::now();
-    let extracted =
-        claude::extract_from_screenshot(&cfg.api_key, &png, &cfg.model, &profile.prompt)
-            .await
-            .map_err(|e| {
-                eprintln!("[VV] ERROR extraction: {}", e);
-                format!("Extraction: {}", e)
-            })?;
+    let extracted = claude::extract_from_screenshot(
+        &cfg.api_key,
+        &png,
+        &cfg.model,
+        &profile.prompt,
+    )
+    .await
+    .map_err(|e| { eprintln!("[VV] ERROR extraction: {}", e); format!("Extraction: {}", e) })?;
     let api_latency = start.elapsed().as_millis() as u64;
-    eprintln!(
-        "[VV] extraction done in {}ms: {} bids, {} asks",
-        api_latency,
-        extracted.bids.len(),
-        extracted.asks.len()
-    );
+    eprintln!("[VV] extraction done in {}ms: {} bids, {} asks", api_latency, extracted.bids.len(), extracted.asks.len());
 
     let cost = config::estimate_cost(cap_w, cap_h, &cfg.model);
 
@@ -147,46 +131,39 @@ async fn capture_and_compare(
         .clone()
         .unwrap_or_else(|| "market.depth".to_string());
     let sym = symbol.clone();
-    let truth_result =
-        tokio::task::spawn_blocking(move || truth::snapshot_depth(&redis_url, &stream, &sym))
-            .await
-            .map_err(|e| format!("Task join: {}", e))?
-            .map_err(|e| {
-                eprintln!("[VV] ERROR truth: {}", e);
-                format!("Truth: {}", e)
-            })?;
-    eprintln!(
-        "[VV] truth snapshot: {} bids, {} asks",
-        truth_result.bids.len(),
-        truth_result.asks.len()
-    );
+    let truth_result = tokio::task::spawn_blocking(move || {
+        truth::snapshot_depth(&redis_url, &stream, &sym)
+    })
+    .await
+    .map_err(|e| format!("Task join: {}", e))?
+    .map_err(|e| { eprintln!("[VV] ERROR truth: {}", e); format!("Truth: {}", e) })?;
+    eprintln!("[VV] truth snapshot: {} bids, {} asks", truth_result.bids.len(), truth_result.asks.len());
 
     // 8. Compare
     let mut report = compare::compare_books(&extracted, &truth_result);
     report.api_latency_ms = api_latency;
     report.estimated_cost_usd = cost;
-    eprintln!(
-        "[VV] result: {:?} | mismatches={}, missing={}, extra={}",
-        report.overall,
-        report.mismatches.len(),
-        report.missing.len(),
-        report.extra.len()
-    );
+    eprintln!("[VV] result: {:?} | mismatches={}, missing={}, extra={}",
+        report.overall, report.mismatches.len(), report.missing.len(), report.extra.len());
 
     Ok(report)
 }
 
-/// Free-mode capture — captures screenshot, stores for sharing. No API call.
+/// Free-mode capture — sends screenshot to Claude with a simple prompt, returns raw text.
 #[tauri::command]
 async fn capture_free(
     window: tauri::Window,
     prompt: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    eprintln!(
-        "[VV] free capture: prompt={}",
-        &prompt[..prompt.len().min(100)]
-    );
+    let cfg = state.config.lock().unwrap().clone();
+    let user_prompt = if prompt.is_empty() {
+        "Describe what you see in this screenshot. Be specific about any data, numbers, charts, or UI elements visible.".to_string()
+    } else {
+        prompt
+    };
+
+    eprintln!("[VV] free capture: prompt={}", &user_prompt[..user_prompt.len().min(100)]);
 
     // Hide, capture, show
     let _ = window.hide();
@@ -195,23 +172,75 @@ async fn capture_free(
     let size = window.outer_size().map_err(|e| e.to_string())?;
     let (cx, cy, cw, ch) = (pos.x, pos.y, size.width, size.height);
 
-    let png = tokio::task::spawn_blocking(move || capture::capture_region(cx, cy, cw, ch))
-        .await
-        .map_err(|e| format!("Task join: {}", e))?
-        .map_err(|e| format!("Capture: {}", e))?;
+    let png = tokio::task::spawn_blocking(move || {
+        capture::capture_region(cx, cy, cw, ch)
+    })
+    .await
+    .map_err(|e| format!("Task join: {}", e))?
+    .map_err(|e| format!("Capture: {}", e))?;
 
     let _ = window.show();
     eprintln!("[VV] free: captured {} bytes", png.len());
 
+    // Send to Claude — raw text response, no JSON parsing
+    let client = reqwest::Client::new();
     let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "max_tokens": 2000,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/png",
+                        "data": b64,
+                    }
+                },
+                {
+                    "type": "text",
+                    "text": user_prompt,
+                }
+            ]
+        }]
+    });
+
+    let start = std::time::Instant::now();
+    let resp = client
+        .post("https://api.anthropic.com/v1/messages")
+        .header("x-api-key", &cfg.api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|e| format!("Network: {}", e))?;
+
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("API error: {}", text));
+    }
+
+    let api_resp: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let content = api_resp["content"][0]["text"]
+        .as_str()
+        .unwrap_or("(no response)")
+        .to_string();
+
+    let ms = start.elapsed().as_millis();
+    eprintln!("[VV] free response ({}ms):\n{}", ms, content);
 
     // Store for share commands
     *state.last_capture.lock().unwrap() = Some(LastCapture {
-        description: String::new(),
+        description: content.clone(),
         image_b64: b64,
     });
 
-    Ok(format!("Captured {} bytes. Image stored for sharing.", png.len()))
+    Ok(content)
 }
 
 /// Start window drag.
@@ -247,8 +276,7 @@ async fn share_discord(
     };
 
     let channel = channel.unwrap_or_else(|| "fleet".to_string());
-    let bridge_url = cfg
-        .discord_bridge_url
+    let bridge_url = cfg.discord_bridge_url
         .unwrap_or_else(|| "http://localhost:8770".to_string());
 
     let client = reqwest::Client::new();
@@ -322,95 +350,68 @@ async fn share_coord(
 }
 
 /// Set click-through on the window (transparent areas pass clicks to windows behind).
-/// Non-async so Tauri runs it on the main thread (required for NSWindow on macOS).
 #[tauri::command]
-fn set_click_through(window: tauri::Window, enabled: bool) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        #[allow(non_snake_case)]
-        mod win32 {
-            extern "system" {
-                pub fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
-                pub fn SetWindowLongW(hWnd: isize, nIndex: i32, dwNewLong: i32) -> i32;
-            }
-            pub const GWL_EXSTYLE: i32 = -20;
-            pub const WS_EX_TRANSPARENT: i32 = 0x00000020;
-            pub const WS_EX_LAYERED: i32 = 0x00080000;
+async fn set_click_through(window: tauri::Window, enabled: bool) -> Result<(), String> {
+    use std::os::raw::c_long;
+    #[allow(non_snake_case)]
+    mod win32 {
+        extern "system" {
+            pub fn GetWindowLongW(hWnd: isize, nIndex: i32) -> i32;
+            pub fn SetWindowLongW(hWnd: isize, nIndex: i32, dwNewLong: i32) -> i32;
         }
-
-        let hwnd = window.hwnd().map_err(|e| format!("No HWND: {}", e))?;
-        let hwnd_val = hwnd.0 as isize;
-
-        unsafe {
-            let style = win32::GetWindowLongW(hwnd_val, win32::GWL_EXSTYLE);
-            let new_style = if enabled {
-                style | win32::WS_EX_TRANSPARENT | win32::WS_EX_LAYERED
-            } else {
-                style & !(win32::WS_EX_TRANSPARENT)
-            };
-            win32::SetWindowLongW(hwnd_val, win32::GWL_EXSTYLE, new_style);
-        }
+        pub const GWL_EXSTYLE: i32 = -20;
+        pub const WS_EX_TRANSPARENT: i32 = 0x00000020;
+        pub const WS_EX_LAYERED: i32 = 0x00080000;
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        use objc2_app_kit::NSWindow;
-        let ns_ptr = window.ns_window().map_err(|e| format!("No NSWindow: {}", e))?;
-        unsafe {
-            let ns_window = &*(ns_ptr as *const NSWindow);
-            ns_window.setIgnoresMouseEvents(enabled);
-        }
-    }
+    let hwnd = window.hwnd().map_err(|e| format!("No HWND: {}", e))?;
+    let hwnd_val = hwnd.0 as isize;
 
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = (window, enabled);
+    unsafe {
+        let style = win32::GetWindowLongW(hwnd_val, win32::GWL_EXSTYLE);
+        let new_style = if enabled {
+            style | win32::WS_EX_TRANSPARENT | win32::WS_EX_LAYERED
+        } else {
+            style & !(win32::WS_EX_TRANSPARENT)
+        };
+        win32::SetWindowLongW(hwnd_val, win32::GWL_EXSTYLE, new_style);
     }
 
     eprintln!("[CE] click-through: {}", if enabled { "ON" } else { "OFF" });
     Ok(())
 }
 
-/// Load grid config from the platform config dir (Condor Eye/grid.json) via IPC (bypasses CSP).
+/// Load grid config from %APPDATA%/Condor Eye/grid.json via IPC (bypasses CSP).
 #[tauri::command]
 async fn load_grid_config() -> Result<serde_json::Value, String> {
     let path = crate::http_api::grid_config_path();
-    let data =
-        std::fs::read_to_string(&path).map_err(|e| format!("No saved grid config: {}", e))?;
-    serde_json::from_str(&data).map_err(|e| format!("Parse grid config: {}", e))
+    let data = std::fs::read_to_string(&path)
+        .map_err(|e| format!("No saved grid config: {}", e))?;
+    serde_json::from_str(&data)
+        .map_err(|e| format!("Parse grid config: {}", e))
 }
 
-/// Save grid config to the platform config dir (Condor Eye/grid.json) via IPC (bypasses CSP).
+/// Save grid config to %APPDATA%/Condor Eye/grid.json via IPC (bypasses CSP).
 #[tauri::command]
 async fn save_grid_config(config: serde_json::Value) -> Result<(), String> {
     let path = crate::http_api::grid_config_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&config).unwrap_or_default(),
-    )
-    .map_err(|e| format!("Save grid config: {}", e))?;
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap_or_default())
+        .map_err(|e| format!("Save grid config: {}", e))?;
     eprintln!("[CE] grid config saved to {}", path.display());
     Ok(())
 }
 
 /// Fetch vision overlay data from the local vision server via IPC (bypasses CSP).
 #[tauri::command]
-async fn fetch_vision(
-    client: tauri::State<'_, reqwest::Client>,
-) -> Result<serde_json::Value, String> {
+async fn fetch_vision(client: tauri::State<'_, reqwest::Client>) -> Result<serde_json::Value, String> {
     let url = std::env::var("VISION_URL")
         .unwrap_or_else(|_| "http://localhost:8090/vision/latest".to_string());
-    let resp = client
-        .get(&url)
-        .send()
-        .await
+    let resp = client.get(&url).send().await
         .map_err(|e| format!("Vision unreachable: {}", e))?;
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let body: serde_json::Value = resp.json().await
         .map_err(|e| format!("Vision parse: {}", e))?;
     Ok(body)
 }
@@ -419,12 +420,12 @@ fn main() {
     // Load .env file — first file to set a variable wins (dotenvy skips existing):
     // 1. cwd/.env (dev mode — highest priority)
     // 2. cwd/../.env (dev from src-tauri/)
-    // 3. platform config dir / Condor Eye/.env (installed app — persistent config)
+    // 3. %APPDATA%/Condor Eye/.env (installed app — persistent config)
     // 4. Next to the exe (fallback)
     let _ = dotenvy::dotenv();
     let _ = dotenvy::from_filename("../.env");
-    if let Some(config_dir) = dirs::config_dir() {
-        let _ = dotenvy::from_path(config_dir.join("Condor Eye").join(".env"));
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let _ = dotenvy::from_path(std::path::Path::new(&appdata).join("Condor Eye").join(".env"));
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -437,15 +438,9 @@ fn main() {
     // Load profiles from the profiles/ directory.
     // Try: exe parent (release), cwd (dev), cwd parent (dev from src-tauri/).
     let profiles_dir = [
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("profiles"))),
+        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("profiles"))),
         Some(std::env::current_dir().unwrap_or_default().join("profiles")),
-        Some(
-            std::env::current_dir()
-                .unwrap_or_default()
-                .join("../profiles"),
-        ),
+        Some(std::env::current_dir().unwrap_or_default().join("../profiles")),
     ]
     .into_iter()
     .flatten()
@@ -456,8 +451,7 @@ fn main() {
     if profiles.is_empty() {
         eprintln!("Warning: no profiles found in {}", profiles_dir.display());
     } else {
-        eprintln!(
-            "Loaded {} profile(s): {:?}",
+        eprintln!("Loaded {} profile(s): {:?}",
             profiles.len(),
             profiles.iter().map(|p| &p.name).collect::<Vec<_>>()
         );
@@ -468,8 +462,7 @@ fn main() {
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .expect("reqwest client");
-    let audio_registry =
-        std::sync::Arc::new(tokio::sync::Mutex::new(audio::TapRegistry::default()));
+    let audio_registry = std::sync::Arc::new(tokio::sync::Mutex::new(audio::TapRegistry::default()));
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -493,52 +486,45 @@ fn main() {
             set_click_through,
         ])
         .setup(move |app| {
-            #[cfg(target_os = "macos")]
-            let platform_mod = Modifiers::META | Modifiers::SHIFT;
-            #[cfg(not(target_os = "macos"))]
-            let platform_mod = Modifiers::CONTROL | Modifiers::SHIFT;
-
-            // Register Ctrl+Shift+C (Cmd+Shift+C on macOS) global shortcut
-            let shortcut = Shortcut::new(Some(platform_mod), Code::KeyC);
+            // Register Ctrl+Shift+C global shortcut
+            let shortcut = Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyC,
+            );
             let handle = app.handle().clone();
-            if let Err(e) =
-                app.global_shortcut()
-                    .on_shortcut(shortcut, move |_app, _shortcut, _event| {
-                        if let Some(window) = handle.get_webview_window("main") {
-                            let _ = window.emit("trigger-capture", ());
-                        }
-                    })
-            {
+            if let Err(e) = app.global_shortcut().on_shortcut(shortcut, move |_app, _shortcut, _event| {
+                if let Some(window) = handle.get_webview_window("main") {
+                    let _ = window.emit("trigger-capture", ());
+                }
+            }) {
                 eprintln!("Warning: failed to register Ctrl+Shift+C shortcut: {}", e);
             }
 
-            // Register Ctrl+Shift+M (Cmd+Shift+M on macOS) to toggle minimal mode
-            let min_shortcut =
-                Shortcut::new(Some(platform_mod), Code::KeyM);
+            // Register Ctrl+Shift+M to toggle minimal mode
+            let min_shortcut = Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyM,
+            );
             let min_handle = app.handle().clone();
-            if let Err(e) =
-                app.global_shortcut()
-                    .on_shortcut(min_shortcut, move |_app, _shortcut, _event| {
-                        if let Some(window) = min_handle.get_webview_window("main") {
-                            let _ = window.emit("toggle-minimal", ());
-                        }
-                    })
-            {
+            if let Err(e) = app.global_shortcut().on_shortcut(min_shortcut, move |_app, _shortcut, _event| {
+                if let Some(window) = min_handle.get_webview_window("main") {
+                    let _ = window.emit("toggle-minimal", ());
+                }
+            }) {
                 eprintln!("Warning: failed to register Ctrl+Shift+M shortcut: {}", e);
             }
 
-            // Register Ctrl+Shift+T (Cmd+Shift+T on macOS) to toggle click-through
-            let ct_shortcut =
-                Shortcut::new(Some(platform_mod), Code::KeyT);
+            // Register Ctrl+Shift+T to toggle click-through
+            let ct_shortcut = Shortcut::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Code::KeyT,
+            );
             let ct_handle = app.handle().clone();
-            if let Err(e) =
-                app.global_shortcut()
-                    .on_shortcut(ct_shortcut, move |_app, _shortcut, _event| {
-                        if let Some(window) = ct_handle.get_webview_window("main") {
-                            let _ = window.emit("toggle-click-through", ());
-                        }
-                    })
-            {
+            if let Err(e) = app.global_shortcut().on_shortcut(ct_shortcut, move |_app, _shortcut, _event| {
+                if let Some(window) = ct_handle.get_webview_window("main") {
+                    let _ = window.emit("toggle-click-through", ());
+                }
+            }) {
                 eprintln!("Warning: failed to register Ctrl+Shift+T shortcut: {}", e);
             }
             // Start Condor Eye HTTP API server
@@ -548,42 +534,16 @@ fn main() {
                 ce_config.condor_eye_bind.clone(),
                 ce_config.condor_eye_port,
             ));
-            #[cfg(target_os = "windows")]
-            {
-                tauri::async_runtime::spawn(http_api::start_audio_server(
-                    ce_config.clone(),
-                    ce_config.audio_bind.clone(),
-                    ce_config.audio_port,
-                    audio_registry.clone(),
-                ));
-                tauri::async_runtime::spawn(audio_watcher::run_watcher(
-                    ce_config,
-                    audio_registry.clone(),
-                ));
-            }
-
-            // macOS: check screen recording permission on startup
-            #[cfg(target_os = "macos")]
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    // Brief delay to let window initialize
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                    match tokio::task::spawn_blocking(|| {
-                        capture::capture_region(0, 0, 1, 1)
-                    }).await {
-                        Ok(Ok(_)) => {
-                            eprintln!("[CE] Screen recording permission: OK");
-                        }
-                        _ => {
-                            eprintln!("[CE] WARNING: Screen recording permission not granted");
-                            if let Some(window) = handle.get_webview_window("main") {
-                                let _ = window.emit("permission-needed", "screen-recording");
-                            }
-                        }
-                    }
-                });
-            }
+            tauri::async_runtime::spawn(http_api::start_audio_server(
+                ce_config.clone(),
+                ce_config.audio_bind.clone(),
+                ce_config.audio_port,
+                audio_registry.clone(),
+            ));
+            tauri::async_runtime::spawn(audio_watcher::run_watcher(
+                ce_config,
+                audio_registry.clone(),
+            ));
             Ok(())
         })
         .run(tauri::generate_context!())

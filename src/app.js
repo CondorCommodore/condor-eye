@@ -10,43 +10,6 @@ const appWindow = getCurrentWindow();
 let penActive = false;
 // Grid editor state — declared early for redrawStrokes reference.
 let gridActive = false;
-
-// Click-through: transparent areas pass clicks to windows behind.
-// Toggle with Ctrl+Shift+T or toolbar button. When ON, you can't click CE UI.
-// Use the global shortcut Ctrl+Shift+C to capture, or Ctrl+Shift+T to toggle back.
-let clickThrough = false; // start interactive so window is grabbable
-async function setClickThrough(enabled) {
-  clickThrough = enabled;
-  try { await invoke('set_click_through', { enabled }); } catch {}
-}
-// Start with click-through OFF so the window is interactive
-setTimeout(() => setClickThrough(false), 500);
-
-// Ctrl+Shift+T toggles click-through
-appWindow.listen('toggle-click-through', () => {
-  setClickThrough(!clickThrough);
-});
-
-// macOS: listen for permission warnings
-appWindow.listen('permission-needed', (event) => {
-  const msg = event.payload === 'screen-recording'
-    ? 'Screen Recording permission needed. Go to System Settings → Privacy & Security → Screen Recording and enable Condor Eye.'
-    : `Permission needed: ${event.payload}`;
-  const results = document.getElementById('results');
-  if (results) {
-    results.textContent = msg;
-    results.style.color = '#ff6b6b';
-  }
-  console.warn(`[CE] ${msg}`);
-});
-
-// Ctrl+Shift+M toggles minimal mode (just the blue border)
-let minimalMode = false;
-appWindow.listen('toggle-minimal', () => {
-  minimalMode = !minimalMode;
-  document.body.classList.toggle('minimal', minimalMode);
-  console.log(`[CE] minimal mode: ${minimalMode ? 'ON' : 'OFF'}`);
-});
 let _lastMouseX = 0, _lastMouseY = 0;
 
 // --- Edge/corner resize for frameless transparent window ---
@@ -921,22 +884,23 @@ function defaultBuffers() {
 
 async function loadGridConfigFromFile() {
   try {
-    const config = await invoke('load_grid_config');
-    // Restore window position/size IMMEDIATELY so it doesn't flash in wrong spot
-    if (config.window) {
-      const w = config.window;
-      console.log(`[grid] restoring window: (${w.x},${w.y}) ${w.w}x${w.h}`);
-      await appWindow.setSize(new PhysicalSize(w.w, w.h));
-      await appWindow.setPosition(new PhysicalPosition(w.x, w.y));
+    const resp = await fetch('http://localhost:9050/api/grid');
+    if (resp.ok) {
+      const config = await resp.json();
+      // Restore window position/size
+      if (config.window) {
+        const w = config.window;
+        console.log(`[grid] restoring window: (${w.x},${w.y}) ${w.w}x${w.h}`);
+        await appWindow.setPosition(new PhysicalPosition(w.x, w.y));
+        await appWindow.setSize(new PhysicalSize(w.w, w.h));
+      }
+      // Restore buffers
+      if (config.buffers && config.buffers.v && config.buffers.h) {
+        console.log('[grid] restored buffer config from file');
+        return config.buffers;
+      }
     }
-    // Restore buffers
-    if (config.buffers && config.buffers.v && config.buffers.h) {
-      console.log('[grid] restored buffer config from file');
-      return config.buffers;
-    }
-  } catch (err) {
-    console.log('[grid] no saved config:', err);
-  }
+  } catch {}
   return null;
 }
 
@@ -958,7 +922,7 @@ function loadGridBuffers() {
 
 async function saveGridBuffers() {
   localStorage.setItem('condor-eye-grid-v2', JSON.stringify(gridBuffers));
-  // Persist buffers + window geometry via IPC (bypasses CSP)
+  // Persist buffers + window geometry to file so it survives cache clears
   try {
     const pos = await appWindow.outerPosition();
     const size = await appWindow.outerSize();
@@ -966,11 +930,15 @@ async function saveGridBuffers() {
       buffers: gridBuffers,
       window: { x: pos.x, y: pos.y, w: size.width, h: size.height },
     };
-    await invoke('save_grid_config', { config });
-    console.log('[grid] config saved to file');
-  } catch (err) {
-    console.error('[grid] save error:', err);
-  }
+    fetch('http://localhost:9050/api/grid', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(config),
+    }).then(r => {
+      if (r.ok) console.log('[grid] config saved to file');
+      else console.error('[grid] save failed:', r.status);
+    }).catch(err => console.error('[grid] save error:', err));
+  } catch {}
 }
 
 function bufferToPixel(frac, orientation) {
@@ -1068,7 +1036,6 @@ gridToggle.addEventListener('click', () => {
     penActive = false;
     penToggle.classList.remove('active');
   }
-
   redrawStrokes();
 });
 

@@ -13,7 +13,8 @@ use tokio::sync::Mutex;
 
 use crate::audio::{self, SharedTapRegistry};
 use crate::capture::{self, Region};
-use crate::config::AppConfig;
+use crate::claude;
+use crate::config::{self, AppConfig};
 
 /// Shared state for the HTTP API server.
 pub struct HttpState {
@@ -40,10 +41,6 @@ pub struct CaptureRequest {
     /// Requires `hwnd` to resolve window bounds. Ignored if `hwnd` is not set.
     #[serde(default)]
     pub no_focus: bool,
-    /// Review provider: "claude", "codex", or "none" (default).
-    /// When "none", capture returns image only with no AI description.
-    #[serde(default)]
-    pub review: crate::review::ReviewProvider,
 }
 
 #[derive(Serialize)]
@@ -180,9 +177,7 @@ async fn handle_audio_tap_stop(
         .audio_registry
         .as_ref()
         .ok_or_else(|| api_error("Audio registry not configured".to_string()))?;
-    let tap = audio::stop_tap(registry, &tap_id)
-        .await
-        .map_err(api_error)?;
+    let tap = audio::stop_tap(registry, &tap_id).await.map_err(api_error)?;
     Ok(Json(tap))
 }
 
@@ -216,7 +211,11 @@ async fn handle_audio_tap_latest_chunk(
         .await
         .ok_or_else(|| api_error(format!("Tap not found: {}", tap_id)))?;
     let bytes = audio::latest_chunk_bytes(&tap).map_err(api_error)?;
-    Ok(([(axum::http::header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "audio/wav")],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn handle_audio_transcripts(
@@ -225,9 +224,12 @@ async fn handle_audio_transcripts(
     Query(query): Query<TranscriptQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     require_capture_token(&state, &headers)?;
-    let items =
-        audio::list_transcripts(&state.config, query.app.as_deref(), query.since.as_deref())
-            .map_err(api_error)?;
+    let items = audio::list_transcripts(
+        &state.config,
+        query.app.as_deref(),
+        query.since.as_deref(),
+    )
+    .map_err(api_error)?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "count": items.len(),
@@ -317,10 +319,12 @@ async fn handle_capture(
         let ry = r.y;
         let rw = r.width;
         let rh = r.height;
-        let png = tokio::task::spawn_blocking(move || capture::capture_region(rx, ry, rw, rh))
-            .await
-            .map_err(|e| api_error(format!("Task join: {}", e)))?
-            .map_err(|e| api_error(format!("Capture: {}", e)))?;
+        let png = tokio::task::spawn_blocking(move || {
+            capture::capture_region(rx, ry, rw, rh)
+        })
+        .await
+        .map_err(|e| api_error(format!("Task join: {}", e)))?
+        .map_err(|e| api_error(format!("Capture: {}", e)))?;
         (png, r)
     } else {
         // Full screen capture
@@ -332,61 +336,89 @@ async fn handle_capture(
 
     eprintln!("[CE] captured {} bytes, region: {:?}", png.len(), region);
 
-    // Opt-in review via local CLI
+    // Send to Condor Vision
     let start = std::time::Instant::now();
-    let description = crate::review::review_screenshot(req.review, &png, &prompt)
-        .await
-        .map_err(|e| api_error(format!("Review: {}", e)))?;
+    let description = claude::describe_screenshot(
+        &state.config.api_key,
+        &png,
+        &state.config.model,
+        &prompt,
+    )
+    .await
+    .map_err(|e| api_error(format!("Vision: {}", e)))?;
     let latency_ms = start.elapsed().as_millis() as u64;
 
+    let cost = config::estimate_cost(region.width, region.height, &state.config.model);
     let image = base64::engine::general_purpose::STANDARD.encode(&png);
 
-    eprintln!(
-        "[CE] capture response: {}ms, {} chars",
-        latency_ms,
-        description.len()
-    );
+    eprintln!("[CE] capture response: {}ms, {} chars", latency_ms, description.len());
 
     Ok(Json(CaptureResponse {
         image,
         description,
         latency_ms,
         region,
-        cost_estimate_usd: 0.0,
+        cost_estimate_usd: cost,
     }))
 }
 
 async fn handle_locate(
-    State(_state): State<Arc<HttpState>>,
+    State(state): State<Arc<HttpState>>,
     Json(req): Json<LocateRequest>,
 ) -> Result<Json<LocateResponse>, (StatusCode, Json<ErrorResponse>)> {
-    // Find by window title (free, instant, no AI)
-    let target = req.target.clone();
-    let windows = tokio::task::spawn_blocking(move || {
-        crate::windows::find_windows(&target)
-    })
-    .await
-    .map_err(|e| api_error(format!("Task join: {}", e)))?;
+    let _guard = state.capture_lock.lock().await;
 
-    if let Some(w) = windows.first() {
-        Ok(Json(LocateResponse {
-            found: true,
-            bounds: Some(Region {
-                x: w.x,
-                y: w.y,
-                width: w.width,
-                height: w.height,
-            }),
-            confidence: "high".to_string(),
-            description: format!("Found window: {} (pid {})", w.title, w.pid),
-        }))
-    } else {
-        Ok(Json(LocateResponse {
-            found: false,
-            bounds: None,
-            confidence: "none".to_string(),
-            description: format!("No window matching '{}' found", req.target),
-        }))
+    // Always full-screen for locate
+    let (png, _screen_region) = tokio::task::spawn_blocking(capture::capture_full_screen)
+        .await
+        .map_err(|e| api_error(format!("Task join: {}", e)))?
+        .map_err(|e| api_error(format!("Capture: {}", e)))?;
+
+    eprintln!("[CE] locate: full screen captured, {} bytes, target: {}", png.len(), req.target);
+
+    let prompt = format!(
+        "You are a screen analysis assistant. Look at this screenshot and find: {}\n\n\
+         Return ONLY a JSON object (no markdown fences) with these fields:\n\
+         - \"found\": boolean — whether you found the target\n\
+         - \"bounds\": object with {{\"x\", \"y\", \"width\", \"height\"}} in pixels, or null if not found\n\
+         - \"confidence\": one of \"high\", \"medium\", \"low\", \"none\"\n\
+         - \"description\": brief description of what you found or why you couldn't find it\n\n\
+         Estimate pixel coordinates based on the image dimensions. Be as accurate as possible.",
+        req.target
+    );
+
+    let start = std::time::Instant::now();
+    let raw = claude::describe_screenshot(
+        &state.config.api_key,
+        &png,
+        &state.config.model,
+        &prompt,
+    )
+    .await
+    .map_err(|e| api_error(format!("Vision: {}", e)))?;
+    let latency_ms = start.elapsed().as_millis() as u64;
+
+    eprintln!("[CE] locate response ({}ms): {}", latency_ms, &raw[..raw.len().min(200)]);
+
+    // Parse the JSON response
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    match serde_json::from_str::<LocateResponse>(cleaned) {
+        Ok(resp) => Ok(Json(resp)),
+        Err(_) => {
+            // If parsing fails, return a best-effort response
+            Ok(Json(LocateResponse {
+                found: false,
+                bounds: None,
+                confidence: "none".to_string(),
+                description: format!("Failed to parse locate response. Raw: {}", &raw[..raw.len().min(300)]),
+            }))
+        }
     }
 }
 
@@ -445,28 +477,19 @@ async fn handle_screenshot(
             .map_err(|e| api_error(format!("Capture: {}", e)))?
     };
 
-    // Auto-save to ~/Downloads/condor-eye-latest.png for local consumption
-    let save_path = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("Downloads")
-        .join("condor-eye-latest.png");
-    let _ = std::fs::write(&save_path, &png);
-    eprintln!("[CE] screenshot saved to {}", save_path.display());
-
     let image = base64::engine::general_purpose::STANDARD.encode(&png);
     Ok(Json(serde_json::json!({
         "image": image,
         "region": { "x": region.x, "y": region.y, "width": region.width, "height": region.height },
         "size_bytes": png.len(),
-        "saved_to": save_path.to_string_lossy(),
     })))
 }
 
 // ── Grid config persistence — survives WebView2 cache clears ──
 
 pub(crate) fn grid_config_path() -> std::path::PathBuf {
-    if let Some(config_dir) = dirs::config_dir() {
-        config_dir.join("Condor Eye").join("grid.json")
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        std::path::Path::new(&appdata).join("Condor Eye").join("grid.json")
     } else {
         std::path::PathBuf::from("grid.json")
     }
@@ -479,73 +502,34 @@ async fn handle_grid_save(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(
-        &path,
-        serde_json::to_string_pretty(&body).unwrap_or_default(),
-    )
-    .map_err(|e| api_error(format!("Save grid: {}", e)))?;
+    std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap_or_default())
+        .map_err(|e| api_error(format!("Save grid: {}", e)))?;
     eprintln!("[CE] grid config saved to {}", path.display());
     Ok(Json(serde_json::json!({"ok": true})))
 }
 
 async fn handle_grid_load() -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
     let path = grid_config_path();
-    let data =
-        std::fs::read_to_string(&path).map_err(|e| api_error(format!("Load grid: {}", e)))?;
-    let json: serde_json::Value =
-        serde_json::from_str(&data).map_err(|e| api_error(format!("Parse grid: {}", e)))?;
+    let data = std::fs::read_to_string(&path)
+        .map_err(|e| api_error(format!("Load grid: {}", e)))?;
+    let json: serde_json::Value = serde_json::from_str(&data)
+        .map_err(|e| api_error(format!("Parse grid: {}", e)))?;
     Ok(Json(json))
 }
 
 // ── Vision proxy — forwards to local vision server so JS stays same-origin ──
 
-async fn handle_vision_proxy() -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)>
-{
-    let url = std::env::var("VISION_URL")
-        .unwrap_or_else(|_| "http://localhost:8090/vision/latest".to_string());
+async fn handle_vision_proxy() -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    let url = std::env::var("VISION_URL").unwrap_or_else(|_| "http://localhost:8090/vision/latest".to_string());
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| api_error(format!("HTTP client: {}", e)))?;
-    let resp = client
-        .get(&url)
-        .send()
-        .await
+    let resp = client.get(&url).send().await
         .map_err(|e| api_error(format!("Vision server unreachable: {}", e)))?;
-    let body: serde_json::Value = resp
-        .json()
-        .await
+    let body: serde_json::Value = resp.json().await
         .map_err(|e| api_error(format!("Vision parse: {}", e)))?;
     Ok(Json(body))
-}
-
-// ── Snap — capture and save to disk, return path (no base64 payload) ──
-
-async fn handle_snap(
-    State(state): State<Arc<HttpState>>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
-    let _guard = state.capture_lock.lock().await;
-
-    let (png, region) = tokio::task::spawn_blocking(capture::capture_full_screen)
-        .await
-        .map_err(|e| api_error(format!("Task join: {}", e)))?
-        .map_err(|e| api_error(format!("Capture: {}", e)))?;
-
-    let save_path = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("Downloads")
-        .join("condor-eye-latest.png");
-    std::fs::write(&save_path, &png)
-        .map_err(|e| api_error(format!("Save: {}", e)))?;
-
-    eprintln!("[CE] snap saved to {}", save_path.display());
-
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "path": save_path.to_string_lossy(),
-        "size_bytes": png.len(),
-        "region": { "x": region.x, "y": region.y, "width": region.width, "height": region.height },
-    })))
 }
 
 // ── Server startup ──
@@ -572,7 +556,6 @@ pub async fn start_server(config: AppConfig, bind_addr: String, port: u16) {
         .route("/api/windows", get(handle_windows))
         .route("/api/vision", get(handle_vision_proxy))
         .route("/api/screenshot", post(handle_screenshot))
-        .route("/api/snap", get(handle_snap))
         .route("/api/grid", get(handle_grid_load))
         .route("/api/grid", post(handle_grid_save))
         .with_state(state);
@@ -583,10 +566,7 @@ pub async fn start_server(config: AppConfig, bind_addr: String, port: u16) {
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!(
-                "[CE] Warning: failed to bind to {}: {}. HTTP API disabled.",
-                addr, e
-            );
+            eprintln!("[CE] Warning: failed to bind to {}: {}. HTTP API disabled.", addr, e);
             return;
         }
     };
@@ -620,30 +600,14 @@ pub async fn start_audio_server(
     }
 
     let app = Router::new()
-        .route("/", get(serve_audio_ui))
         .route("/api/condor_audio/status", get(handle_audio_status))
         .route("/api/condor_audio/sessions", get(handle_audio_sessions))
         .route("/api/condor_audio/taps", post(handle_audio_tap_start))
-        .route(
-            "/api/condor_audio/taps/{tap_id}",
-            get(handle_audio_tap_get).delete(handle_audio_tap_stop),
-        )
-        .route(
-            "/api/condor_audio/taps/{tap_id}/latest",
-            get(handle_audio_tap_latest_chunk),
-        )
-        .route(
-            "/api/condor_audio/taps/{tap_id}/latest-transcript",
-            get(handle_audio_latest_transcript),
-        )
-        .route(
-            "/api/condor_audio/transcripts",
-            get(handle_audio_transcripts),
-        )
-        .route(
-            "/api/condor_audio/transcripts/{transcript_id}",
-            get(handle_audio_transcript_get),
-        )
+        .route("/api/condor_audio/taps/{tap_id}", get(handle_audio_tap_get).delete(handle_audio_tap_stop))
+        .route("/api/condor_audio/taps/{tap_id}/latest", get(handle_audio_tap_latest_chunk))
+        .route("/api/condor_audio/taps/{tap_id}/latest-transcript", get(handle_audio_latest_transcript))
+        .route("/api/condor_audio/transcripts", get(handle_audio_transcripts))
+        .route("/api/condor_audio/transcripts/{transcript_id}", get(handle_audio_transcript_get))
         .with_state(state);
 
     let addr = format!("{}:{}", bind_addr, port);
@@ -652,10 +616,7 @@ pub async fn start_audio_server(
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
-            eprintln!(
-                "[condor_audio] Warning: failed to bind to {}: {}. Audio API disabled.",
-                addr, e
-            );
+            eprintln!("[condor_audio] Warning: failed to bind to {}: {}. Audio API disabled.", addr, e);
             return;
         }
     };
@@ -663,13 +624,6 @@ pub async fn start_audio_server(
     if let Err(e) = axum::serve(listener, app).await {
         eprintln!("[condor_audio] HTTP server error: {}", e);
     }
-}
-
-async fn serve_audio_ui() -> impl IntoResponse {
-    Response::builder()
-        .header("content-type", "text/html; charset=utf-8")
-        .body(include_str!("audio_ui.html").to_string())
-        .unwrap()
 }
 
 fn require_capture_token(

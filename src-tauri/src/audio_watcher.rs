@@ -14,10 +14,7 @@ pub async fn run_watcher(config: AppConfig, registry: SharedTapRegistry) {
         match enumerate_audio_sessions() {
             Ok(sessions) => {
                 if !sessions.is_empty() {
-                    eprintln!(
-                        "[condor_audio] {} active audio session(s) detected",
-                        sessions.len()
-                    );
+                    eprintln!("[condor_audio] {} active audio session(s) detected", sessions.len());
                 }
             }
             Err(err) => {

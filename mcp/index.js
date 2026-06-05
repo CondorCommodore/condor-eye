@@ -201,6 +201,17 @@ async function isAudioReachable(host) {
   } catch { return false; }
 }
 
+async function isAudioReachable(host) {
+  try {
+    const token = await getCaptureToken();
+    const resp = await fetch(`http://${host}/api/condor_audio/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(3_000),
+    });
+    return resp.ok;
+  } catch { return false; }
+}
+
 async function tryLaunch() {
   try {
     const { execFile } = await import("child_process");
@@ -307,6 +318,55 @@ async function handleWindows(args) {
 async function handleStatus(args) {
   const host = args.host || DEFAULT_HOST;
   return callApi(host, "GET", "/api/status");
+}
+
+async function handleAudioStatus(args) {
+  const host = args.host || DEFAULT_AUDIO_HOST;
+  await ensureAudioRunning(host);
+  return callApi(host, "GET", "/api/condor_audio/status", null, true, true);
+}
+
+async function handleAudioStart(args) {
+  const host = args.host || DEFAULT_AUDIO_HOST;
+  await ensureAudioRunning(host);
+  return callApi(host, "POST", "/api/condor_audio/taps", {
+    app: args.app,
+    ...(args.pid ? { pid: args.pid } : {}),
+  }, true, true);
+}
+
+async function handleAudioStop(args) {
+  const host = args.host || DEFAULT_AUDIO_HOST;
+  await ensureAudioRunning(host);
+  return callApi(host, "DELETE", `/api/condor_audio/taps/${encodeURIComponent(args.tap_id)}`, null, true, true);
+}
+
+async function handleAudioLatest(args) {
+  const host = args.host || DEFAULT_AUDIO_HOST;
+  await ensureAudioRunning(host);
+  return callApi(
+    host,
+    "GET",
+    `/api/condor_audio/taps/${encodeURIComponent(args.tap_id)}/latest-transcript`,
+    null,
+    true,
+    true
+  );
+}
+
+async function ensureAudioRunning(host) {
+  if (await isAudioReachable(host)) return;
+  if (host === DEFAULT_AUDIO_HOST) {
+    await ensureRunning(DEFAULT_HOST);
+    for (let i = 0; i < 10; i++) {
+      await new Promise(r => setTimeout(r, 400));
+      if (await isAudioReachable(host)) return;
+    }
+  }
+  throw new Error(
+    `Condor Audio API is not running (${host} unreachable). ` +
+    `Start the desktop app and ensure the localhost-only audio listener is enabled.`
+  );
 }
 
 async function handleAudioStatus(args) {
